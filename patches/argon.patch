@@ -1802,6 +1802,40 @@ index 94c0b70..2a4b697 100644
 +		c.Close()
 +	}
 +}
+diff --git a/internal/app/config.go b/internal/app/config.go
+index 6468742..861000e 100644
+--- a/internal/app/config.go
++++ b/internal/app/config.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"os"
+ 	"sync"
++	"time"
+ )
+ 
+ type Config struct {
+@@ -87,6 +88,21 @@ var (
+ 	cfgOnce sync.Once
+ )
+ 
++// retryBackoff 第 attempt 次重试前的等待：指数退避，首重试 500ms、
++// 之后翻倍，上限取 RetryDelaySec（默认 2s）。瞬时故障（空响应、XSRF、
++// 网络抖动）第一次重试的成功率最高，固定等 2s 的话一次抖动就白等两秒。
++func retryBackoff(attempt int) time.Duration {
++	max := time.Duration(rtCfg().RetryDelaySec) * time.Second
++	if max <= 0 {
++		return 0
++	}
++	d := 500 * time.Millisecond << uint(attempt)
++	if d > max {
++		return max
++	}
++	return d
++}
++
+ func defaultConfig() Config {
+ 	return Config{
+ 		Port:           8083,
 diff --git a/internal/app/context_file.go b/internal/app/context_file.go
 index df9b3ed..bafa02b 100644
 --- a/internal/app/context_file.go
@@ -2026,7 +2060,7 @@ index 0a91957..0ef325a 100644
  				if err != nil || res.AccountID != ids[1] || sent != 1 {
  					t.Fatalf("应换到付费号发出：err=%v 发出 %d 次", err, sent)
 diff --git a/internal/app/conversation.go b/internal/app/conversation.go
-index 5de5923..fc90fb2 100644
+index 5de5923..d412e47 100644
 --- a/internal/app/conversation.go
 +++ b/internal/app/conversation.go
 @@ -1,6 +1,7 @@
@@ -2121,7 +2155,7 @@ index 5de5923..fc90fb2 100644
  					logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
  				}
 -				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
-+				if werr := sleepCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second); werr != nil {
++				if werr := sleepCtx(ctx, retryBackoff(attempt)); werr != nil {
 +					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, werr
 +				}
  			}
@@ -2132,7 +2166,7 @@ index 5de5923..fc90fb2 100644
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
 -				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
-+				if werr := sleepCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second); werr != nil {
++				if werr := sleepCtx(ctx, retryBackoff(attempt)); werr != nil {
 +					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, werr
 +				}
  			}
@@ -2579,10 +2613,32 @@ index e547380..84c2a28 100644
  
  // 跳登录页且 cookie 里没 OSID 要点名缺 OSID；有 OSID、或跳的是 /sorry，都不能误报。
 diff --git a/internal/app/cookie_pool.go b/internal/app/cookie_pool.go
-index 7bfb92c..2e34b81 100644
+index 7bfb92c..7cc09c0 100644
 --- a/internal/app/cookie_pool.go
 +++ b/internal/app/cookie_pool.go
-@@ -201,10 +201,17 @@ func accountDelete(id int64) error {
+@@ -151,9 +151,13 @@ func accountInsert(label, cookie, note string) (int64, error) {
+ 	if cookie == "" {
+ 		return 0, fmt.Errorf("cookie 不能为空")
+ 	}
+-	return insertID(
++	id, err := insertID(
+ 		`INSERT INTO accounts(label, cookie, status, note, created_at) VALUES (?,?,?,?,?)`,
+ 		strings.TrimSpace(label), cookie, "enabled", strings.TrimSpace(note), time.Now().Unix())
++	if err == nil {
++		invalidateAccountCache()
++	}
++	return id, err
+ }
+ 
+ // accountList 返回池里全部账号，按 id 升序。
+@@ -197,15 +201,28 @@ func accountByID(id int64) *CookieAccount {
+ // accountDelete 删除一条。
+ func accountDelete(id int64) error {
+ 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
++	if err == nil {
++		invalidateAccountCache()
++	}
+ 	return err
  }
  
  // accountSetStatus 改状态（enabled / disabled）。
@@ -2598,9 +2654,169 @@ index 7bfb92c..2e34b81 100644
 +		return err
 +	}
  	_, err := getDB().Exec(`UPDATE accounts SET status=? WHERE id=?`, status, id)
++	if err == nil {
++		invalidateAccountCache()
++	}
  	return err
  }
-@@ -747,25 +754,41 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
+ 
+@@ -213,6 +230,9 @@ func accountSetStatus(id int64, status string) error {
+ func accountUpdateMeta(id int64, label, note string) error {
+ 	_, err := getDB().Exec(`UPDATE accounts SET label=?, note=? WHERE id=?`,
+ 		strings.TrimSpace(label), strings.TrimSpace(note), id)
++	if err == nil {
++		invalidateAccountCache()
++	}
+ 	return err
+ }
+ 
+@@ -225,6 +245,9 @@ func accountSetAuthUser(id int64, n int) error {
+ 		return fmt.Errorf("账号序号要在 0..%d 之间，收到 %d", maxAuthUser, n)
+ 	}
+ 	_, err := getDB().Exec(`UPDATE accounts SET authuser=? WHERE id=?`, n, id)
++	if err == nil {
++		invalidateAccountCache()
++	}
+ 	return err
+ }
+ 
+@@ -515,6 +538,72 @@ func poolHasCookie(cookie string) bool {
+ // 全是方言分支）。挑号只是一次极快的 SELECT+UPDATE，串行化的争用可忽略。
+ var pickMu sync.Mutex
+ 
++// accountCache 是挑号用的内存副本：按 fail_count、last_used_at、id 排序的 enabled
++// 账号列表。原来每请求都 SELECT 一次（还拿着 pickMu 串行），账号一多就白白
++// 等 DB 往返；缓存只在账号状态变化时失效，挑号直接走内存。
++var (
++	accountCacheMu  sync.RWMutex
++	accountCache    []CookieAccount
++	accountCacheOK  bool
++)
++
++func invalidateAccountCache() {
++	accountCacheMu.Lock()
++	accountCacheOK = false
++	accountCache = nil
++	accountCacheMu.Unlock()
++}
++
++func loadAccountCache() []CookieAccount {
++	rows, err := getDB().Query(
++		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser
++		 FROM accounts WHERE status='enabled' ORDER BY fail_count ASC, last_used_at ASC, id ASC`)
++	if err != nil {
++		return nil
++	}
++	defer rows.Close()
++	var out []CookieAccount
++	for rows.Next() {
++		var a CookieAccount
++		if err := rows.Scan(&a.ID, &a.Label, &a.Cookie, &a.Status, &a.Note,
++			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser); err != nil {
++			continue
++		}
++		out = append(out, a)
++	}
++	return out
++}
++
++// sortAccountCache 按跟 SQL 一致的顺序重排：fail_count、last_used_at、id 升序。
++func sortAccountCache(list []CookieAccount) {
++	sort.Slice(list, func(i, j int) bool {
++		if list[i].FailCount != list[j].FailCount {
++			return list[i].FailCount < list[j].FailCount
++		}
++		if list[i].LastUsedAt != list[j].LastUsedAt {
++			return list[i].LastUsedAt < list[j].LastUsedAt
++		}
++		return list[i].ID < list[j].ID
++	})
++}
++
++func accountCacheSnapshot() []CookieAccount {
++	accountCacheMu.RLock()
++	if accountCacheOK {
++		defer accountCacheMu.RUnlock()
++		return accountCache
++	}
++	accountCacheMu.RUnlock()
++	accountCacheMu.Lock()
++	defer accountCacheMu.Unlock()
++	if accountCacheOK {
++		return accountCache
++	}
++	accountCache = loadAccountCache()
++	accountCacheOK = true
++	return accountCache
++}
++
+ // pickCookieAccount 从池里挑一个 enabled 账号，按 last_used_at 最久优先，
+ // 挑中后立刻把 last_used_at 记为现在（下次轮到别人）。池空返回 (nil,false)。
+ func pickCookieAccount() (*CookieAccount, bool) {
+@@ -541,29 +630,20 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
+ func pickCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) bool) (*CookieAccount, bool) {
+ 	pickMu.Lock()
+ 	defer pickMu.Unlock()
+-	// 健康的排前面，同样健康的按最久未用轮转。
+-	//
+-	// 不这么排的话坏号会跟好号平起平坐地轮到，而挑到坏号时它没有绑定的出口，
+-	// 出口就按"无偏好"选了；等换号换到好号，出口已经定死 —— 于是好号的出口
+-	// 粘性被坏号带偏。实测 1 好 2 坏时出口在两个代理间对半分。
+-	rows, err := getDB().Query(
+-		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser
+-		 FROM accounts WHERE status='enabled' ORDER BY fail_count ASC, last_used_at ASC, id ASC`)
+-	if err != nil {
+-		return nil, false
+-	}
+-	defer rows.Close()
+-	for rows.Next() {
+-		var a CookieAccount
+-		if err := rows.Scan(&a.ID, &a.Label, &a.Cookie, &a.Status, &a.Note,
+-			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser); err != nil {
+-			continue
+-		}
++	// 从内存缓存挑：挑中后把 last_used_at 记成现在并重排，下次轮到别人。
++	// DB 写回同步做（单行 UPDATE 很便宜），内存副本先行更新保证轮转顺序立即可见。
++	list := accountCacheSnapshot()
++	for i := range list {
++		a := list[i]
+ 		if skip[a.ID] || (accept != nil && !accept(&a)) {
+ 			continue
+ 		}
+-		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), a.ID)
+-		return &a, true
++		now := time.Now().Unix()
++		list[i].LastUsedAt = now
++		sortAccountCache(list)
++		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, now, a.ID)
++		picked := a
++		return &picked, true
+ 	}
+ 	return nil, false
+ }
+@@ -602,11 +682,13 @@ func markAccountResult(id int64, ok bool, errStr string) {
+ 		_, _ = getDB().Exec(
+ 			`UPDATE accounts SET last_ok_at=?, fail_count=0, last_error='' WHERE id=?`,
+ 			time.Now().Unix(), id)
++		invalidateAccountCache()
+ 		return
+ 	}
+ 	_, _ = getDB().Exec(
+ 		`UPDATE accounts SET fail_count=fail_count+1, last_error=? WHERE id=?`,
+ 		truncate(errStr, 200), id)
++	invalidateAccountCache()
+ 	autoDisableIfDead(id)
+ }
+ 
+@@ -635,6 +717,7 @@ func autoDisableIfDead(id int64) {
+ 	}
+ 	if _, err := getDB().Exec(
+ 		`UPDATE accounts SET status='disabled' WHERE id=? AND status='enabled'`, id); err == nil {
++		invalidateAccountCache()
+ 		logf("[cookie] 账号 #%d 连续 %d 次鉴权失败，已自动停用", id, fails)
+ 	}
+ }
+@@ -747,25 +830,41 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
  		name = "直连"
  	}
  
@@ -2649,7 +2865,7 @@ index 7bfb92c..2e34b81 100644
  	detail := "登录态有效"
  	if extractSAPISID(a.Cookie) == "" {
  		detail += "，但缺 SAPISID（算不出授权头，部分接口会被当匿名）"
-@@ -784,6 +807,8 @@ func explainCookieFailure(err error) string {
+@@ -784,6 +883,8 @@ func explainCookieFailure(err error) string {
  		return "出口被上游限流，换个代理再试（不是 cookie 的问题）"
  	case strings.Contains(msg, "缺 OSID"):
  		return "cookie 缺 OSID：gemini.google.com 现在要求这一项，请在 gemini.google.com 页面重新导出"
@@ -2658,7 +2874,15 @@ index 7bfb92c..2e34b81 100644
  	case strings.Contains(msg, "HTTP 302"):
  		return "cookie 无效：被重定向到登录页"
  	default:
-@@ -854,6 +879,66 @@ func mergeSetCookie(cookie string, setCookie []string) string {
+@@ -797,6 +898,7 @@ func bindAccountProxy(accountID, proxyID int64) {
+ 		return
+ 	}
+ 	_, _ = getDB().Exec(`UPDATE accounts SET proxy_id=? WHERE id=?`, proxyID, accountID)
++	invalidateAccountCache()
+ }
+ 
+ // accountDisplayName 面板/记录里显示的账号名，没填标签就用 #id。
+@@ -854,6 +956,66 @@ func mergeSetCookie(cookie string, setCookie []string) string {
  	return strings.Join(parts, "; ")
  }
  
@@ -2725,7 +2949,7 @@ index 7bfb92c..2e34b81 100644
  // cookieIdentity 取能代表"这是哪个账号"的那几项。
  //
  // SAPISID 用来算授权头、__Secure-1PSID 是会话主键，两者都不随刷新变化（2 小时
-@@ -882,14 +967,15 @@ func updateAccountCookie(id int64, cookie string) {
+@@ -882,14 +1044,16 @@ func updateAccountCookie(id int64, cookie string) {
  	if id <= 0 || cookie == "" {
  		return
  	}
@@ -2741,10 +2965,11 @@ index 7bfb92c..2e34b81 100644
  	}
 -	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
 +	writeAccountCookieLocked(id, cookie)
++	invalidateAccountCache()
  }
  
  // markXSRFFailure 记一次取 XSRF（抓 /app）失败：是 cookie 的错才累加失败计数，
-@@ -901,8 +987,8 @@ func markXSRFFailure(id int64, err error) {
+@@ -901,8 +1065,8 @@ func markXSRFFailure(id int64, err error) {
  		return // 同一次抓取的失败由去抓的那个请求记，见 sharedXSRFError
  	}
  	if loginRedirectWhileAlive(id, err) {
@@ -2755,7 +2980,7 @@ index 7bfb92c..2e34b81 100644
  		return
  	}
  	if xsrfErrBlamesCookie(err) {
-@@ -934,16 +1020,16 @@ func loginRedirectWhileAlive(id int64, err error) bool {
+@@ -934,16 +1098,16 @@ func loginRedirectWhileAlive(id int64, err error) bool {
  	if se.Status < 300 || se.Status >= 400 || !strings.HasPrefix(se.Location, "accounts.google.com") {
  		return false
  	}
@@ -2780,7 +3005,7 @@ index 7bfb92c..2e34b81 100644
  	if err == nil {
  		return false
  	}
-@@ -954,13 +1040,72 @@ func xsrfErrBlamesCookie(err error) bool {
+@@ -954,13 +1118,72 @@ func xsrfErrBlamesCookie(err error) bool {
  	if !errors.As(err, &se) {
  		return false
  	}
@@ -2859,7 +3084,7 @@ index 7bfb92c..2e34b81 100644
  }
  
  // xsrfErrBlamesExit 判断取 XSRF（抓 /app）失败要不要记到出口头上（recordProxyResult）。
-@@ -1063,9 +1208,12 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult,
+@@ -1063,11 +1286,15 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult,
  	if reenable {
  		status = "enabled"
  	}
@@ -2873,7 +3098,10 @@ index 7bfb92c..2e34b81 100644
 +	if err != nil {
  		return accountSyncResult{}, err
  	}
++	invalidateAccountCache()
  	if reenable {
+ 		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)
+ 	}
 diff --git a/internal/app/cookie_session_test.go b/internal/app/cookie_session_test.go
 new file mode 100644
 index 0000000..0e9c136
@@ -3260,7 +3488,7 @@ index 0000000..0e9c136
 +	}
 +}
 diff --git a/internal/app/gemini.go b/internal/app/gemini.go
-index c0edbc5..3e92ac6 100644
+index c0edbc5..60b2453 100644
 --- a/internal/app/gemini.go
 +++ b/internal/app/gemini.go
 @@ -15,6 +15,7 @@ import (
@@ -3507,8 +3735,8 @@ index c0edbc5..3e92ac6 100644
 +	lh := newLineHandler(onDelta, onReasoning, stopWhen, strictCheck)
 +	tracker, rtracker := lh.tracker, lh.rtracker
 +
-+	retryWait := func() error {
-+		return sleepCtx(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second)
++	retryWait := func(attempt int) error {
++		return sleepCtx(ctx, retryBackoff(attempt))
  	}
  
 -	// 新协议（#43）：同一个 inner，只换传输层；返回的 raw 已包成老格式，下面的判断原样适用。
@@ -3580,7 +3808,7 @@ index c0edbc5..3e92ac6 100644
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
 -				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
-+				if werr := retryWait(); werr != nil {
++				if werr := retryWait(attempt); werr != nil {
 +					return attrib(werr)
 +				}
  			}
@@ -3616,7 +3844,7 @@ index c0edbc5..3e92ac6 100644
  			}
  			if attempt < rtCfg().RetryAttempts-1 {
 -				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
-+				if werr := retryWait(); werr != nil {
++				if werr := retryWait(attempt); werr != nil {
 +					return attrib(werr)
 +				}
  			}
@@ -3627,7 +3855,7 @@ index c0edbc5..3e92ac6 100644
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, rtCfg().RetryAttempts, len(raw))
 -				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
-+				if werr := retryWait(); werr != nil {
++				if werr := retryWait(attempt); werr != nil {
 +					return attrib(werr)
 +				}
  			}
@@ -3638,7 +3866,7 @@ index c0edbc5..3e92ac6 100644
  			if attempt < rtCfg().RetryAttempts-1 {
  				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
 -				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
-+				if werr := retryWait(); werr != nil {
++				if werr := retryWait(attempt); werr != nil {
 +					return attrib(werr)
 +				}
  			}
